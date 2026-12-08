@@ -963,6 +963,52 @@ def _run_recon_author_feedback(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_recon_pack_multiview(args: argparse.Namespace) -> int:
+    from usdcraft.reconstruction.multiview_optimize import pack_multiview_evidence
+
+    try:
+        result = pack_multiview_evidence(
+            Path(args.source),
+            out_dir=Path(args.output),
+            num_views=args.views,
+            resolution=args.resolution,
+            normalize_tabletop=not args.no_normalize,
+            device=args.device,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _run_recon_optimize(args: argparse.Namespace) -> int:
+    from usdcraft.reconstruction.multiview_optimize import optimize_model_multiview
+
+    try:
+        result = optimize_model_multiview(
+            Path(args.model),
+            Path(args.multiview_evidence),
+            out_dir=Path(args.output),
+            backend=args.backend,
+            max_iters=args.max_iters,
+            budget_s=args.budget,
+            lambda_phys=args.lambda_phys,
+            optimize_pose=args.optimize_pose,
+            polish=not args.no_polish,
+            num_workers=args.workers,
+            write_back=args.write_back,
+            run_check=args.check,
+            compile_out=Path(args.compile_out) if args.compile_out else None,
+            device=args.device,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def _run_rematerialize(args: argparse.Namespace) -> int:
     from usdcraft.generation.rematerialize import rematerialize_record
 
@@ -1751,6 +1797,39 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     photo_annotate.add_argument("manifest", help="The package's photo_evidence.json.")
     photo_annotate.set_defaults(func=_run_recon_annotate_photo)
+
+    pack_mv = sub.add_parser(
+        "recon-pack-multiview",
+        help="Pack calibrated multi-view RGB + mask images (no 3D mesh) into a multiview_evidence.v1 folder.",
+    )
+    pack_mv.add_argument("source", help="Source mesh (.obj/.glb/.stl/.usd) to render calibrated views from.")
+    pack_mv.add_argument("--output", required=True, help="Output directory for the multi-view evidence package.")
+    pack_mv.add_argument("--views", type=int, default=6, help="Number of calibrated views (4-8; default: 6).")
+    pack_mv.add_argument("--resolution", type=int, default=256, help="Square image resolution in pixels (default: 256).")
+    pack_mv.add_argument("--no-normalize", action="store_true", help="Keep raw source coordinates instead of centering XY and resting z_min=0.")
+    pack_mv.add_argument("--device", default="cuda", help="Torch/nvdiffrast device (default: cuda).")
+    pack_mv.set_defaults(func=_run_recon_pack_multiview)
+
+    recon_opt = sub.add_parser(
+        "recon-optimize",
+        help="Continuously optimize PARAMS in a USDCraft model.py against calibrated multi-view images and emit 3D sensitivity + physics diagnostics.",
+    )
+    recon_opt.add_argument("model", help="Path to the parametric USDCraft model.py.")
+    recon_opt.add_argument("multiview_evidence", help="Path to a multiview_evidence.v1 directory or manifest JSON.")
+    recon_opt.add_argument("--output", required=True, help="Output directory for diagnostic JSON, diff mask sheets, and summaries.")
+    recon_opt.add_argument("--backend", choices=["direct_fd", "design_velocity", "cmaes"], default="direct_fd", help="Inner optimization engine (default: direct_fd).")
+    recon_opt.add_argument("--budget", type=float, default=20.0, help="Wall-clock optimization budget in seconds (default: 20.0).")
+    recon_opt.add_argument("--max-iters", type=int, default=35, help="Maximum inner optimization iterations (default: 35).")
+    recon_opt.add_argument("--lambda-phys", type=float, default=0.4, help="Differentiable Warp static-stability penalty weight (default: 0.4).")
+    recon_opt.add_argument("--optimize-pose", action="store_true", help="Enable GPU-native 6-DOF pose optimization alongside shape parameters.")
+    recon_opt.add_argument("--no-polish", action="store_true", help="Disable post-gradient coordinate polish.")
+    recon_opt.add_argument("--workers", type=int, default=0, help="Parallel subprocess workers for perturbations (0 = fast in-process; default: 0).")
+    recon_opt.add_argument("--write-back", action="store_true", help="Update PARAMS defaults in-place inside model.py with fitted values.")
+    recon_opt.add_argument("--check", action="store_true", help="Also run `usdcraft check` on model.py after fitting.")
+    recon_opt.add_argument("--compile-out", default=None, help="Optional directory to export compiled URDF/USD/USDZ via `usdcraft compile`.")
+    recon_opt.add_argument("--device", default="cuda", help="Torch/nvdiffrast device (default: cuda).")
+    recon_opt.set_defaults(func=_run_recon_optimize)
+
     generation_view = sub.add_parser(
         "generation-render", help="Used by the agent during a run: render the current model."
     )

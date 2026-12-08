@@ -71,6 +71,21 @@ calibrated photo, the object's mask and the mesh's pose in that camera. The agen
 object's outline to the photo and can compare its model against it; `usdcraft recon-annotate-photo
 photo_evidence.json` draws the outlined photo to pass as `--image`.
 
+## Multi-view continuous optimization (IDR integration)
+
+When the optional `idr` package (`inverse-differentiable-renderer`) is installed in the active
+environment, two additional commands support mesh-free calibrated multi-view reconstruction:
+
+```bash
+usdcraft recon-pack-multiview target.obj --output inputs/multiview_evidence --views 6 --resolution 256
+usdcraft recon-optimize model.py inputs/multiview_evidence --output author_feedback/opt_001 --write-back --check
+```
+
+`recon-optimize` fits top-level `PARAMS = {name: (init, min, max)}` in `model.py` using
+`nvdiffrast` `DirectFD` + NVIDIA Warp static balance loss, runs a Warp rigid-body drop test, and
+writes 3D `add_mass_clusters` / `carve_hole_clusters` / `saturated_params` diagnostics alongside
+a 3-view Red/Blue difference sheet (`diff_sheet.png`) for outer-agent structural repair.
+
 ## Results
 
 A successful run prints the new `record_id`; the record holds the `model.py`, the source, the photo
