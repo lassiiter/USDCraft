@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-import fcntl
+from storage import _flock as fcntl
 import json
 import shutil
 from collections.abc import Iterator
