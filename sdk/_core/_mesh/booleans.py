@@ -28,7 +28,7 @@ from typing import Iterable, List, Sequence, Tuple, Union, cast
 import manifold3d as _m3d
 import numpy as np
 
-from ..assets import get_active_asset_session
+from ..assets import current_fast_eval_config, get_active_asset_session
 from ..types import Mesh
 from .common import (
     _EPS,
@@ -487,6 +487,20 @@ def mesh_from_geometry(
     session = get_active_asset_session(create_if_missing=True)
     if session is None:
         raise RuntimeError("Failed to create a managed asset session")
+    fast_cfg = current_fast_eval_config()
+    if fast_cfg is not None and fast_cfg.skip_disk_io:
+        verts_arr = np.asarray(geometry.vertices, dtype=np.float32)
+        faces_arr = np.asarray(geometry.faces, dtype=np.int32)
+        ref = session.register_in_memory_mesh(name_s, verts_arr, faces_arr)
+        return Mesh(
+            filename=ref,
+            name=name_s,
+            source_geometry=_primitive_source_geometry(geometry),
+            source_transform=_primitive_source_transform(geometry),
+            materialized_path=None,
+            normal_crease_deg=geometry.normal_crease_deg,
+            unexported_texture=geometry.texture is not None,
+        )
     info = session.register_mesh_text(name_s, geometry.to_obj())
     return Mesh(
         filename=info.ref,

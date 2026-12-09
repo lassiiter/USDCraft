@@ -29,9 +29,12 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
+
 from sdk._core.assets import (
     AssetContextLike,
     AssetSession,
+    current_fast_eval_config,
     get_active_asset_session,
     resolve_asset_context,
 )
@@ -217,26 +220,73 @@ def _tessellate_cadquery_shape(
     return vertices, triangles
 
 
+def _drop_degenerate_triangles_np(
+    verts: np.ndarray, tris: np.ndarray
+) -> np.ndarray:
+    if len(tris) == 0:
+        return tris
+    distinct = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])
+    tris = tris[distinct]
+    if len(tris) == 0:
+        return tris
+    pa = verts[tris[:, 0]]
+    pb = verts[tris[:, 1]]
+    pc = verts[tris[:, 2]]
+    u = pb - pa
+    v = pc - pa
+    cross = np.cross(u, v)
+    area2 = np.einsum("ij,ij->i", cross, cross)
+    u2 = np.einsum("ij,ij->i", u, u)
+    v2 = np.einsum("ij,ij->i", v, v)
+    edge2 = np.maximum(np.maximum(u2, v2), 1e-300)
+    keep = (u2 > 0.0) & (v2 > 0.0) & (area2 > (1e-14) * edge2 * edge2)
+    return tris[keep]
+
+
 def _drop_degenerate_triangles(
     vertices: list[Vec3], triangles: list[tuple[int, int, int]]
 ) -> list[tuple[int, int, int]]:
-    kept: list[tuple[int, int, int]] = []
-    for a, b, c in triangles:
-        if len({a, b, c}) != 3:
-            continue
-        pa, pb, pc = vertices[a], vertices[b], vertices[c]
-        if pa == pb or pb == pc or pa == pc:
-            continue
-        ux, uy, uz = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
-        vx, vy, vz = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
-        cross = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
-        area2 = cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2
-        edge2 = max(ux * ux + uy * uy + uz * uz, vx * vx + vy * vy + vz * vz, 1e-300)
-        # relative test: a sliver thinner than ~1e-7 of its longest edge is numerically flat
-        if area2 <= (1e-14) * edge2 * edge2:
-            continue
-        kept.append((a, b, c))
-    return kept
+    if not triangles:
+        return []
+    verts_np = np.asarray(vertices, dtype=np.float64)
+    tris_np = np.asarray(triangles, dtype=np.int64)
+    kept_np = _drop_degenerate_triangles_np(verts_np, tris_np)
+    return [(int(a), int(b), int(c)) for a, b, c in kept_np.tolist()]
+
+
+def _tessellate_cadquery_shape_np(
+    shape: Any,
+    *,
+    tolerance: float = 0.001,
+    angular_tolerance: float = 0.1,
+    unit_scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        vertices_raw, triangles_raw = shape.tessellate(
+            float(tolerance),
+            float(angular_tolerance),
+        )
+    except TypeError:
+        vertices_raw, triangles_raw = shape.tessellate(float(tolerance))
+
+    if not vertices_raw:
+        raise ValueError("CadQuery tessellation produced no vertices")
+    if not triangles_raw:
+        raise ValueError("CadQuery tessellation produced no faces")
+
+    if hasattr(vertices_raw[0], "toTuple"):
+        verts = np.asarray([v.toTuple() for v in vertices_raw], dtype=np.float64)
+    elif hasattr(vertices_raw[0], "x"):
+        verts = np.asarray([(v.x, v.y, v.z) for v in vertices_raw], dtype=np.float64)
+    else:
+        verts = np.asarray(vertices_raw, dtype=np.float64)
+    if float(unit_scale) != 1.0:
+        verts *= float(unit_scale)
+    tris = np.asarray(triangles_raw, dtype=np.int64)
+    tris = _drop_degenerate_triangles_np(verts, tris)
+    if len(tris) == 0:
+        raise ValueError("CadQuery tessellation produced only degenerate faces")
+    return verts.astype(np.float32), tris.astype(np.int32)
 
 
 def tessellate_cadquery(
@@ -581,6 +631,36 @@ def export_cadquery_mesh(
         cache_probe_path = session.mesh_path("__cadquery_cache_probe__.obj", ensure_dir=False)
     cq = _require_cadquery()
     shape = _coerce_shape(model, cq)
+    fast_cfg = current_fast_eval_config()
+    if fast_cfg is not None:
+        if fast_cfg.min_tolerance is not None:
+            tolerance = max(float(tolerance), float(fast_cfg.min_tolerance))
+        if fast_cfg.min_angular_tolerance is not None:
+            angular_tolerance = max(float(angular_tolerance), float(fast_cfg.min_angular_tolerance))
+        if fast_cfg.skip_disk_io and not legacy_mode:
+            verts_f32, tris_i32 = _tessellate_cadquery_shape_np(
+                shape,
+                tolerance=tolerance,
+                angular_tolerance=angular_tolerance,
+                unit_scale=unit_scale,
+            )
+            mn_arr = verts_f32.min(axis=0)
+            mx_arr = verts_f32.max(axis=0)
+            local_aabb: AABB = (
+                (float(mn_arr[0]), float(mn_arr[1]), float(mn_arr[2])),
+                (float(mx_arr[0]), float(mx_arr[1]), float(mx_arr[2])),
+            )
+            ref = session.register_in_memory_mesh(logical_name, verts_f32, tris_i32)
+            return CadQueryMeshExport(
+                mesh=Mesh(
+                    filename=ref,
+                    name=mesh_name,
+                    materialized_path=None,
+                ),
+                local_aabb=local_aabb,
+                center_xyz=_aabb_center(local_aabb),
+                size_xyz=_aabb_size(local_aabb),
+            )
     cache_key = _cadquery_mesh_cache_key(
         shape,
         tolerance=tolerance,

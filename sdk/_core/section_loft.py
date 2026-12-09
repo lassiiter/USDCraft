@@ -28,6 +28,7 @@ import numpy as np
 
 from sdk._dependencies import require_cadquery
 
+from .assets import current_fast_eval_config
 from .errors import ValidationError
 from .mesh import MeshGeometry, _geometry_from_manifold, _manifold_from_geometry
 
@@ -324,7 +325,10 @@ def _repair_mesh_geometry(geometry: MeshGeometry) -> MeshGeometry:
     )
 
     with suppress(Exception):
-        repaired = _geometry_from_manifold(_manifold_from_geometry(repaired, name="geometry"))
+        repaired = _geometry_from_manifold(
+            _manifold_from_geometry(repaired, name="geometry"),
+            merge_planar_faces=False,
+        )
 
     return repaired
 
@@ -377,12 +381,27 @@ def section_loft(
 
     shape = _apply_symmetry_shape(shape, symmetry=spec.symmetry)
 
-    if spec.repair in {"auto", "kernel"}:
+    fast_cfg = current_fast_eval_config()
+    tess = spec.tessellation
+    if fast_cfg is not None:
+        tol = (
+            max(float(tess.tolerance), float(fast_cfg.min_tolerance))
+            if fast_cfg.min_tolerance is not None
+            else float(tess.tolerance)
+        )
+        ang = (
+            max(float(tess.angular_tolerance), float(fast_cfg.min_angular_tolerance))
+            if fast_cfg.min_angular_tolerance is not None
+            else float(tess.angular_tolerance)
+        )
+        tess = LoftTessellation(tolerance=tol, angular_tolerance=ang)
+
+    if spec.repair in {"auto", "kernel"} and not (fast_cfg is not None and fast_cfg.skip_loft_repair):
         shape = _heal_shape(shape, solid=bool(spec.solid and spec.cap))
 
-    geometry = _mesh_from_shape(shape, tessellation=spec.tessellation)
+    geometry = _mesh_from_shape(shape, tessellation=tess)
 
-    if spec.repair in {"auto", "mesh"}:
+    if spec.repair in {"auto", "mesh"} and not (fast_cfg is not None and fast_cfg.skip_loft_repair):
         geometry = _repair_mesh_geometry(geometry)
 
     return geometry

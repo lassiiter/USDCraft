@@ -28,7 +28,7 @@ import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterator, Optional, Union
 
 from .errors import ValidationError
 
@@ -39,6 +39,22 @@ _LEGACY_MESH_PREFIX = "meshes/"
 _DEFAULT_MESH_SUBDIR = "assets/meshes"
 _CURRENT_ASSET_SESSION: contextvars.ContextVar[AssetSession | None] = contextvars.ContextVar(
     "usdcraft_asset_session",
+    default=None,
+)
+
+
+@dataclass(frozen=True)
+class FastEvalConfig:
+    """In-memory fast evaluation settings for inner optimization probes."""
+
+    skip_disk_io: bool = True
+    min_tolerance: float | None = 0.0035
+    min_angular_tolerance: float | None = 0.25
+    skip_loft_repair: bool = True
+
+
+_FAST_EVAL_CONFIG: contextvars.ContextVar[FastEvalConfig | None] = contextvars.ContextVar(
+    "usdcraft_fast_eval_config",
     default=None,
 )
 
@@ -136,6 +152,9 @@ class AssetSession:
         default_factory=dict, init=False, repr=False
     )
     _refs: dict[str, ManagedMeshInfo] = field(default_factory=dict, init=False, repr=False)
+    _in_memory_meshes: dict[str, tuple[Any, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -393,6 +412,31 @@ class AssetSession:
     def register_input_mesh(self, logical_name: str) -> ManagedMeshInfo:
         return self.register_mesh_file(logical_name, self.input_mesh_source(logical_name))
 
+    def register_in_memory_mesh(
+        self,
+        logical_name: str,
+        vertices: Any,
+        faces: Any,
+    ) -> str:
+        """Store triangulated ``(vertices, faces)`` directly in memory without writing OBJ files."""
+        slug = _slugify_asset_name(logical_name)
+        ref = f"{self.mesh_subdir}/{slug}.obj"
+        idx = 1
+        while ref in self._in_memory_meshes:
+            ref = f"{self.mesh_subdir}/{slug}--{idx}.obj"
+            idx += 1
+        self._in_memory_meshes[ref] = (vertices, faces)
+        return ref
+
+    def get_in_memory_mesh(self, filename: str | os.PathLike[str]) -> tuple[Any, Any] | None:
+        key = os.fspath(filename).replace("\\", "/")
+        hit = self._in_memory_meshes.get(key)
+        if hit is not None:
+            return hit
+        if not key.startswith(f"{self.mesh_subdir}/"):
+            return self._in_memory_meshes.get(f"{self.mesh_subdir}/{key}")
+        return None
+
 
 @dataclass(frozen=True)
 class AssetContext:
@@ -459,6 +503,20 @@ def activate_asset_session(session: AssetSession) -> Iterator[AssetSession]:
         yield session
     finally:
         _CURRENT_ASSET_SESSION.reset(token)
+
+
+def current_fast_eval_config() -> FastEvalConfig | None:
+    return _FAST_EVAL_CONFIG.get()
+
+
+@contextlib.contextmanager
+def fast_eval_mode(config: FastEvalConfig | None = None) -> Iterator[FastEvalConfig | None]:
+    cfg = FastEvalConfig() if config is None else config
+    token = _FAST_EVAL_CONFIG.set(cfg)
+    try:
+        yield cfg
+    finally:
+        _FAST_EVAL_CONFIG.reset(token)
 
 
 def asset_session_for_script(script_path: str | Path) -> AssetSession:
@@ -570,11 +628,14 @@ __all__ = [
     "AssetContext",
     "AssetContextLike",
     "AssetSession",
+    "FastEvalConfig",
     "ManagedMeshInfo",
     "activate_asset_session",
     "asset_session_for_script",
     "coerce_asset_context",
     "current_asset_session",
+    "current_fast_eval_config",
+    "fast_eval_mode",
     "get_active_asset_session",
     "mesh_from_input",
     "require_mesh_filename",
